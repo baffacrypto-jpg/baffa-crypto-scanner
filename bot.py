@@ -18,33 +18,35 @@ if not BOT_TOKEN or not CHAT_ID:
 
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DEX = "https://api.dexscreener.com"
+GECKO = "https://api.geckoterminal.com/api/v2"
+JUPITER = "https://api.jup.ag/tokens/v2"
 HELIUS_TX = "https://api.helius.xyz/v0"
 RUGCHECK = "https://api.rugcheck.xyz"
 
 STATE_FILE = Path("seen_tokens.json")
 
-# MARKET CAP RULES
+# MARKET CAP
 MIN_MARKET_CAP = 5000
 MAX_MARKET_CAP = 100000
 
-# SCANNER SETTINGS
+# SCANNER
 MAX_ALERTS_PER_SCAN = 8
-MAX_CANDIDATES = 150
+MAX_CANDIDATES = 300
 MIN_LIQUIDITY = 8000
 MIN_VOLUME_5M = 1500
 MIN_BUYS_5M = 5
 MAX_TOKEN_AGE_HOURS = 720
 
-# WHALE BUY THRESHOLD
+# WHALE ESTIMATE
 WHALE_BUY_USD = 2000
 
-# ANTI-BUNDLE SETTINGS
+# ANTI-CLUSTER
 MIN_IDENTIFIED_BUYERS = 5
 MAX_BUYERS_TO_CHECK = 12
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "BAFFA-SOLANA-RADER/2.0"
+    "User-Agent": "BAFFA-SOLANA-RADER/3.0"
 })
 
 
@@ -53,6 +55,7 @@ session.headers.update({
 # ==========================================
 
 def send_message(message):
+
     response = session.post(
         f"{TG}/sendMessage",
         json={
@@ -74,6 +77,7 @@ def send_message(message):
 # ==========================================
 
 def load_seen():
+
     try:
         if STATE_FILE.exists():
             return set(json.loads(STATE_FILE.read_text()))
@@ -84,28 +88,32 @@ def load_seen():
 
 
 def save_seen(seen):
+
     STATE_FILE.write_text(
         json.dumps(sorted(seen))
     )
 
 
 # ==========================================
-# HTTP HELPERS
+# HTTP
 # ==========================================
 
 def get_json(url):
+
     response = session.get(
         url,
         timeout=25
     )
 
     response.raise_for_status()
+
     return response.json()
 
 
 def helius_transactions(address, limit=100):
+
     if not HELIUS_API_KEY:
-        raise RuntimeError("HELIUS_API_KEY missing")
+        raise RuntimeError("Helius API key missing")
 
     url = (
         f"{HELIUS_TX}/addresses/{address}/transactions"
@@ -133,16 +141,36 @@ def helius_transactions(address, limit=100):
 
 def get_tokens():
 
-    sources = [
+    found = {}
+
+    def add_token(address, source):
+
+        if not address:
+            return
+
+        if not isinstance(address, str):
+            return
+
+        if address in found:
+            found[address]["sources"].add(source)
+        else:
+            found[address] = {
+                "chainId": "solana",
+                "tokenAddress": address,
+                "sources": {source}
+            }
+
+    # DEXSCREENER
+    dex_sources = [
         f"{DEX}/token-profiles/latest/v1",
         f"{DEX}/token-boosts/latest/v1",
         f"{DEX}/token-boosts/top/v1"
     ]
 
-    found = {}
+    for url in dex_sources:
 
-    for url in sources:
         try:
+
             data = get_json(url)
 
             if not isinstance(data, list):
@@ -150,19 +178,124 @@ def get_tokens():
 
             for item in data:
 
-                if item.get("chainId") != "solana":
-                    continue
+                if item.get("chainId") == "solana":
 
-                address = item.get("tokenAddress")
-
-                if address:
-                    found[address] = item
+                    add_token(
+                        item.get("tokenAddress"),
+                        "DexScreener"
+                    )
 
         except Exception as error:
-            print("Discovery error:", error)
+
+            print(
+                "DexScreener error:",
+                str(error)[:120]
+            )
+
+    # GECKOTERMINAL
+    gecko_sources = [
+        f"{GECKO}/networks/solana/new_pools?include=base_token",
+        f"{GECKO}/networks/solana/trending_pools?include=base_token"
+    ]
+
+    for url in gecko_sources:
+
+        try:
+
+            response = session.get(
+                url,
+                headers={
+                    "Accept": "application/json;version=20230302"
+                },
+                timeout=25
+            )
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            for item in data.get("included", []):
+
+                if item.get("type") != "token":
+                    continue
+
+                token_id = item.get("id", "")
+
+                if token_id.startswith("solana_"):
+
+                    add_token(
+                        token_id.replace("solana_", "", 1),
+                        "GeckoTerminal"
+                    )
+
+            # Also inspect pool relationships
+            for pool in data.get("data", []):
+
+                relationships = pool.get(
+                    "relationships", {}
+                )
+
+                base = relationships.get(
+                    "base_token", {}
+                ).get("data") or {}
+
+                token_id = base.get("id", "")
+
+                if token_id.startswith("solana_"):
+
+                    add_token(
+                        token_id.replace("solana_", "", 1),
+                        "GeckoTerminal"
+                    )
+
+        except Exception as error:
+
+            print(
+                "GeckoTerminal error:",
+                str(error)[:120]
+            )
+
+    # JUPITER RECENT AND TRENDING
+    jupiter_sources = [
+        f"{JUPITER}/recent",
+        f"{JUPITER}/toptrending/5m",
+        f"{JUPITER}/toptraded/5m"
+    ]
+
+    for url in jupiter_sources:
+
+        try:
+
+            # Keyless Jupiter requests have a low rate limit.
+            time.sleep(2.2)
+
+            response = session.get(
+                url,
+                timeout=25
+            )
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            if isinstance(data, list):
+
+                for item in data:
+
+                    add_token(
+                        item.get("id"),
+                        "Jupiter"
+                    )
+
+        except Exception as error:
+
+            print(
+                "Jupiter discovery error:",
+                str(error)[:120]
+            )
 
     print(
-        "Unique Solana candidates:",
+        "Unique Solana candidates from all sources:",
         len(found)
     )
 
@@ -170,7 +303,7 @@ def get_tokens():
 
 
 # ==========================================
-# ANTI-BUNDLE / ANTI-CLUSTER
+# ANTI-BUNDLE / CLUSTER
 # ==========================================
 
 def anti_bundle_cluster(pair_address, mint):
@@ -211,6 +344,7 @@ def anti_bundle_cluster(pair_address, mint):
                     slot_buyers[slot].add(buyer)
 
         if len(buyers) < MIN_IDENTIFIED_BUYERS:
+
             return (
                 "UNKNOWN",
                 "Not enough identifiable buyers"
@@ -267,6 +401,7 @@ def anti_bundle_cluster(pair_address, mint):
                             ].add(buyer)
 
             except Exception as error:
+
                 print(
                     "Wallet history error:",
                     str(error)[:100]
@@ -321,7 +456,7 @@ def anti_bundle_cluster(pair_address, mint):
 
 
 # ==========================================
-# BUYING ACTIVITY / WHALE CHECK
+# BUYING ACTIVITY
 # ==========================================
 
 def analyze_buying_activity(
@@ -333,9 +468,7 @@ def analyze_buying_activity(
     result = {
         "buyers": 0,
         "whales": 0,
-        "largest_buy": 0,
-        "wallets": [],
-        "status": "NOT VERIFIED"
+        "largest_buy": 0
     }
 
     try:
@@ -369,10 +502,13 @@ def analyze_buying_activity(
                 )
 
                 try:
+
                     token_amount = float(
                         transfer.get("tokenAmount", 0)
                     )
+
                 except (TypeError, ValueError):
+
                     token_amount = 0
 
             if not buyer or token_amount <= 0:
@@ -395,7 +531,6 @@ def analyze_buying_activity(
         result["buyers"] = len(buyers)
         result["whales"] = whale_count
         result["largest_buy"] = largest_buy
-        result["wallets"] = list(buyers.keys())
 
         return result
 
@@ -410,14 +545,10 @@ def analyze_buying_activity(
 
 
 # ==========================================
-# SMART MONEY CHECK
+# SMART MONEY
 # ==========================================
 
 def smart_money_status():
-
-    # Ba za mu kira wallet Smart Money ba
-    # sai an tabbatar da tarihin cinikinsa,
-    # ribarsa da asarar da ya yi.
 
     return (
         "NOT VERIFIED",
@@ -442,15 +573,11 @@ def analyze_risk(mint):
 
         report = response.json()
 
-        score = report.get(
-            "score_normalised"
-        )
+        score = report.get("score_normalised")
 
         risks = report.get("risks") or []
 
-        lp_locked = report.get(
-            "lpLockedPct"
-        )
+        lp_locked = report.get("lpLockedPct")
 
         if score is None:
 
@@ -541,11 +668,17 @@ def analyze_holders(mint):
         ).get("token_accounts") or []
 
         if not accounts:
-            return "No accounts returned", "Unavailable"
+
+            return (
+                "No accounts returned",
+                "Unavailable"
+            )
 
         def amount(account):
+
             try:
                 return int(account.get("amount", 0))
+
             except (ValueError, TypeError):
                 return 0
 
@@ -599,9 +732,7 @@ def scan():
 
     alerts_sent = 0
 
-    print(
-        "Starting BAFFA SOLANA RADER scan"
-    )
+    print("Starting BAFFA SOLANA RADER scan")
 
     print(
         f"Market cap range: ${MIN_MARKET_CAP:,} - ${MAX_MARKET_CAP:,}"
@@ -652,21 +783,33 @@ def scan():
                 pair.get("liquidity") or {}
             ).get("usd", 0)
 
-            market_cap = (
-                pair.get("marketCap")
-                or pair.get("fdv")
-                or 0
-            )
+            # STRICT: USE MARKET CAP ONLY
+            market_cap = pair.get("marketCap")
 
-            # STRICT MARKET CAP LIMIT
+            if market_cap is None:
+
+                print(
+                    f"Rejected {mint}: Market cap unavailable"
+                )
+
+                continue
+
+            try:
+                market_cap = float(market_cap)
+
+            except (ValueError, TypeError):
+                continue
+
             if not (
                 MIN_MARKET_CAP
                 <= market_cap
                 <= MAX_MARKET_CAP
             ):
+
                 print(
                     f"Rejected {mint}: Market cap ${market_cap:,.0f}"
                 )
+
                 continue
 
             volume = (
@@ -680,9 +823,7 @@ def scan():
             buys = txns.get("buys", 0)
             sells = txns.get("sells", 0)
 
-            created = pair.get(
-                "pairCreatedAt"
-            )
+            created = pair.get("pairCreatedAt")
 
             if not created:
                 continue
@@ -707,28 +848,24 @@ def scan():
 
             base = pair.get("baseToken") or {}
 
-            name = base.get(
-                "name", "Unknown"
-            )
-
-            symbol = base.get(
-                "symbol", "Unknown"
-            )
+            name = base.get("name", "Unknown")
+            symbol = base.get("symbol", "Unknown")
 
             chart = pair.get("url", "")
 
-            pair_address = pair.get(
-                "pairAddress"
-            )
+            pair_address = pair.get("pairAddress")
 
             if not pair_address:
                 continue
 
             try:
+
                 token_price = float(
                     pair.get("priceUsd") or 0
                 )
+
             except (ValueError, TypeError):
+
                 token_price = 0
 
             if token_price <= 0:
@@ -743,11 +880,9 @@ def scan():
             )
 
             print(
-                f"{symbol}: Bundle={bundle_status}"
+                f"{symbol}: Anti-cluster={bundle_status}"
             )
 
-            # Strict: unverified or rejected tokens
-            # will not receive an alert.
             if bundle_status != "PASS":
                 continue
 
@@ -767,7 +902,7 @@ def scan():
                 "⚡ BAFFA FAST ALERT ⚡\n\n"
                 f"Token: {name} ({symbol})\n"
                 f"Mint: {mint}\n\n"
-                f"Market Cap/FDV: ${market_cap:,.0f}\n"
+                f"Market Cap: ${market_cap:,.0f}\n"
                 f"Liquidity: ${liquidity:,.0f}\n"
                 f"Age: {age:.1f} hours\n\n"
                 f"5m Buys: {buys}\n"
@@ -775,8 +910,8 @@ def scan():
                 f"5m Volume: ${volume:,.0f}\n\n"
                 "🐋 BUYING ACTIVITY\n"
                 f"Identified buyers: {activity['buyers']}\n"
-                f"Possible whale buys: {activity['whales']}\n"
-                f"Largest estimated buy: ${activity['largest_buy']:,.0f}\n\n"
+                f"Possible whale transfers: {activity['whales']}\n"
+                f"Largest estimated transfer: ${activity['largest_buy']:,.0f}\n\n"
                 "🧠 SMART MONEY\n"
                 f"Status: {smart_status}\n"
                 f"{smart_details}\n\n"
@@ -808,15 +943,15 @@ def scan():
                 "🔎 BAFFA FULL TOKEN REPORT 🔎\n\n"
                 f"Token: {name} ({symbol})\n"
                 f"Mint: {mint}\n\n"
-                f"Market Cap/FDV: ${market_cap:,.0f}\n"
+                f"Market Cap: ${market_cap:,.0f}\n"
                 f"Liquidity: ${liquidity:,.0f}\n"
                 f"Age: {age:.1f} hours\n\n"
                 f"5m Buys: {buys}\n"
                 f"5m Sells: {sells}\n"
                 f"5m Volume: ${volume:,.0f}\n\n"
                 "🐋 WHALE ACTIVITY\n"
-                f"Possible whale buys: {activity['whales']}\n"
-                f"Largest estimated buy: ${activity['largest_buy']:,.0f}\n\n"
+                f"Possible whale transfers: {activity['whales']}\n"
+                f"Largest estimated transfer: ${activity['largest_buy']:,.0f}\n\n"
                 "🧠 SMART MONEY\n"
                 f"Status: {smart_status}\n"
                 f"{smart_details}\n\n"
@@ -833,8 +968,8 @@ def scan():
                 f"Risks:\n{risk_text}\n\n"
                 f"Chart: {chart}\n\n"
                 "IMPORTANT:\n"
-                "Whale amounts are estimates from available token transfers.\n"
-                "Smart Money profitability is not yet verified.\n"
+                "Whale amounts are estimates, not verified buys.\n"
+                "Smart Money profitability is not verified.\n"
                 "Bundle screening is heuristic, not proof.\n"
                 "No signal guarantees profit or safety."
             )
