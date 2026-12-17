@@ -1,20 +1,20 @@
 import os
 import time
 import requests
+from datetime import datetime, timezone
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 if not BOT_TOKEN:
-    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing")
+    raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable")
 
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DEX = "https://api.dexscreener.com"
 
 chat_ids = set()
 seen_tokens = set()
-volume_history = {}
-offset = 0
-
+previous_volume = {}
+last_update_id = 0
 
 def send_message(chat_id, message):
     try:
@@ -27,47 +27,31 @@ def send_message(chat_id, message):
         pass
 
 
-def telegram_updates():
-    global offset
+def get_updates():
+    global last_update_id
 
     try:
-        data = requests.get(
+        response = requests.get(
             f"{TG}/getUpdates",
-            params={"offset": offset, "timeout": 10},
+            params={"offset": last_update_id + 1, "timeout": 10},
             timeout=15
-        ).json()
+        )
+        data = response.json()
 
         for update in data.get("result", []):
-            offset = update["update_id"] + 1
+            last_update_id = update["update_id"]
 
             msg = update.get("message", {})
             chat = msg.get("chat", {})
             chat_id = chat.get("id")
-            command = msg.get("text", "")
+            text = msg.get("text", "")
 
-            if not chat_id:
-                continue
-
-            if command == "/start":
+            if chat_id and text.startswith("/start"):
                 chat_ids.add(chat_id)
                 send_message(
                     chat_id,
-                    "BAFFA CRYPTO SCANNER is active! "
-                    "I will send Solana token alerts here."
-                )
-
-            elif command == "/status":
-                send_message(
-                    chat_id,
-                    "Scanner is running. Solana monitoring is active."
-                )
-
-            elif command == "/help":
-                send_message(
-                    chat_id,
-                    "/start - Activate alerts\n"
-                    "/status - Check scanner\n"
-                    "/help - Help"
+                    "BAFFA CRYPTO SCANNER is now connected! "
+                    "I will send Solana token alerts when the filters match."
                 )
 
     except requests.RequestException:
@@ -75,130 +59,140 @@ def telegram_updates():
 
 
 def get_latest_tokens():
-    url = f"{DEX}/token-profiles/latest/v1"
-
     try:
-        response = requests.get(url, timeout=20)
+        response = requests.get(
+            f"{DEX}/token-profiles/latest/v1",
+            timeout=20
+        )
         response.raise_for_status()
 
-        tokens = response.json()
-
+        data = response.json()
         return [
-            token for token in tokens
-            if token.get("chainId") == "solana"
+            item for item in data
+            if item.get("chainId") == "solana"
         ]
 
     except (requests.RequestException, ValueError):
         return []
 
 
-def scan_token(address):
-    url = f"{DEX}/token-pairs/v1/solana/{address}"
-
+def get_token_pair(address):
     try:
-        response = requests.get(url, timeout=20)
+        response = requests.get(
+            f"{DEX}/latest/dex/tokens/{address}",
+            timeout=20
+        )
         response.raise_for_status()
-        pairs = response.json()
 
-        if not isinstance(pairs, list) or not pairs:
-            return
+        pairs = response.json().get("pairs") or []
 
-        pair = max(
-            pairs,
-            key=lambda p: float(
-                (p.get("liquidity") or {}).get("usd") or 0
-            )
+        solana_pairs = [
+            pair for pair in pairs
+            if pair.get("chainId") == "solana"
+            and pair.get("liquidity", {}).get("usd", 0) >= 10000
+        ]
+
+        if not solana_pairs:
+            return None
+
+        return max(
+            solana_pairs,
+            key=lambda p: p.get("liquidity", {}).get("usd", 0)
         )
 
-        liquidity = float(
-            (pair.get("liquidity") or {}).get("usd") or 0
-        )
+    except (requests.RequestException, ValueError):
+        return None
 
-        market_cap = float(
-            pair.get("marketCap") or pair.get("fdv") or 0
-        )
 
-        created = pair.get("pairCreatedAt")
+def check_token(token):
+    address = token.get("tokenAddress")
 
-        if not created:
-            return
+    if not address or address in seen_tokens:
+        return
 
-        age_hours = (time.time() * 1000 - created) / 3600000
+    pair = get_token_pair(address)
 
-        if not (2 <= age_hours <= 168):
-            return
+    if not pair:
+        return
 
-        if not (10000 <= market_cap <= 100000):
-            return
+    liquidity = pair.get("liquidity", {}).get("usd", 0)
+    market_cap = pair.get("marketCap") or pair.get("fdv") or 0
 
-        if liquidity < 10000:
-            return
+    volume = pair.get("volume", {})
+    volume_5m = volume.get("m5", 0)
 
-        volume = pair.get("volume") or {}
-        changes = pair.get("priceChange") or {}
-        txns = pair.get("txns") or {}
-        m5 = txns.get("m5") or {}
+    txns = pair.get("txns", {}).get("m5", {})
+    buys = txns.get("buys", 0)
+    sells = txns.get("sells", 0)
 
-        buys = int(m5.get("buys") or 0)
-        sells = int(m5.get("sells") or 0)
-        volume_5m = float(volume.get("m5") or 0)
+    created = pair.get("pairCreatedAt")
 
-        old_volume = volume_history.get(address, 0)
-        volume_history[address] = volume_5m
+    if not created:
+        return
 
-        if old_volume <= 0 or volume_5m <= old_volume:
-            return
+    age_hours = (
+        datetime.now(timezone.utc).timestamp() * 1000 - created
+    ) / 3600000
 
-        if buys <= sells:
-            return
+    # Our scanner filters
+    if not (10000 <= market_cap <= 100000):
+        return
 
-        if address in seen_tokens:
-            return
+    if liquidity < 10000:
+        return
 
-        seen_tokens.add(address)
+    if not (2 <= age_hours <= 168):
+        return
 
-        name = pair.get("baseToken", {}).get("name", "Unknown")
-        symbol = pair.get("baseToken", {}).get("symbol", "?")
-        dex_url = pair.get("url", "")
-        price = pair.get("priceUsd", "Unknown")
+    if buys <= sells:
+        return
 
-        message = (
-            "🚨 BAFFA CRYPTO SCANNER ALERT 🚨\n\n"
-            f"Token: {name} ({symbol})\n"
-            f"Price: ${price}\n"
-            f"Market Cap/FDV: ${market_cap:,.0f}\n"
-            f"Liquidity: ${liquidity:,.0f}\n"
-            f"Age: {age_hours:.1f} hours\n"
-            f"5m Buyers: {buys}\n"
-            f"5m Sellers: {sells}\n"
-            f"5m Volume: ${volume_5m:,.0f}\n\n"
-            f"Chart: {dex_url}\n\n"
-            "⚠️ Research carefully before trading."
-        )
+    old_volume = previous_volume.get(address)
+    previous_volume[address] = volume_5m
 
-        for chat_id in list(chat_ids):
-            send_message(chat_id, message)
+    if old_volume is None or old_volume <= 0:
+        return
 
-    except (requests.RequestException, ValueError, TypeError):
-        pass
+    if volume_5m < old_volume * 1.15:
+        return
+
+    name = pair.get("baseToken", {}).get("name", "Unknown")
+    symbol = pair.get("baseToken", {}).get("symbol", "Unknown")
+    pair_url = pair.get("url", "")
+
+    alert = (
+        "🚨 BAFFA CRYPTO SCANNER 🚨\n\n"
+        f"Token: {name} ({symbol})\n"
+        f"Market Cap/FDV: ${market_cap:,.0f}\n"
+        f"Liquidity: ${liquidity:,.0f}\n"
+        f"Age: {age_hours:.1f} hours\n"
+        f"5m Buys: {buys}\n"
+        f"5m Sells: {sells}\n"
+        f"5m Volume: ${volume_5m:,.0f}\n\n"
+        f"Chart: {pair_url}\n\n"
+        "⚠️ Research alert only. Not a buy signal. "
+        "Check token risks before trading."
+    )
+
+    for chat_id in list(chat_ids):
+        send_message(chat_id, alert)
+
+    seen_tokens.add(address)
 
 
 def main():
     print("BAFFA CRYPTO SCANNER started")
 
     while True:
-        telegram_updates()
+        get_updates()
 
         tokens = get_latest_tokens()
 
-        for token in tokens[:30]:
-            address = token.get("tokenAddress")
+        for token in tokens:
+            check_token(token)
+            time.sleep(1)
 
-            if address:
-                scan_token(address)
-                time.sleep(1)
-
-        time.sleep(30)
+        time.sleep(60)
 
 
 if __name__ == "__main__":
