@@ -1,0 +1,1 @@
+# baffa-crypto-scanner
