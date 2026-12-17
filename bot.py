@@ -3,7 +3,11 @@ import json
 import time
 import requests
 from pathlib import Path
-from collections import Counter, defaultdict
+from collections import defaultdict
+
+# ==========================================
+# BAFFA SOLANA RADER
+# ==========================================
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -14,17 +18,39 @@ if not BOT_TOKEN or not CHAT_ID:
 
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DEX = "https://api.dexscreener.com"
-RUGCHECK = "https://api.rugcheck.xyz"
-HELIUS_RPC = "https://mainnet.helius-rpc.com/"
 HELIUS_TX = "https://api.helius.xyz/v0"
+RUGCHECK = "https://api.rugcheck.xyz"
+
 STATE_FILE = Path("seen_tokens.json")
 
+# MARKET CAP RULES
+MIN_MARKET_CAP = 5000
+MAX_MARKET_CAP = 100000
+
+# SCANNER SETTINGS
 MAX_ALERTS_PER_SCAN = 8
-MAX_CANDIDATES = 120
+MAX_CANDIDATES = 150
+MIN_LIQUIDITY = 8000
+MIN_VOLUME_5M = 1500
+MIN_BUYS_5M = 5
+MAX_TOKEN_AGE_HOURS = 720
+
+# WHALE BUY THRESHOLD
+WHALE_BUY_USD = 2000
+
+# ANTI-BUNDLE SETTINGS
+MIN_IDENTIFIED_BUYERS = 5
 MAX_BUYERS_TO_CHECK = 12
 
 session = requests.Session()
+session.headers.update({
+    "User-Agent": "BAFFA-SOLANA-RADER/2.0"
+})
 
+
+# ==========================================
+# TELEGRAM
+# ==========================================
 
 def send_message(message):
     response = session.post(
@@ -36,33 +62,77 @@ def send_message(message):
         },
         timeout=25
     )
+
     response.raise_for_status()
 
     if not response.json().get("ok"):
-        raise RuntimeError("Telegram rejected message")
+        raise RuntimeError("Telegram message failed")
 
+
+# ==========================================
+# SEEN TOKENS
+# ==========================================
 
 def load_seen():
     try:
         if STATE_FILE.exists():
             return set(json.loads(STATE_FILE.read_text()))
     except Exception as error:
-        print(f"State error: {error}")
+        print("State error:", error)
 
     return set()
 
 
 def save_seen(seen):
-    STATE_FILE.write_text(json.dumps(sorted(seen)))
+    STATE_FILE.write_text(
+        json.dumps(sorted(seen))
+    )
 
+
+# ==========================================
+# HTTP HELPERS
+# ==========================================
 
 def get_json(url):
-    response = session.get(url, timeout=20)
+    response = session.get(
+        url,
+        timeout=25
+    )
+
     response.raise_for_status()
     return response.json()
 
 
+def helius_transactions(address, limit=100):
+    if not HELIUS_API_KEY:
+        raise RuntimeError("HELIUS_API_KEY missing")
+
+    url = (
+        f"{HELIUS_TX}/addresses/{address}/transactions"
+        f"?api-key={HELIUS_API_KEY}&limit={limit}"
+    )
+
+    response = session.get(
+        url,
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    if not isinstance(data, list):
+        raise RuntimeError("Invalid Helius response")
+
+    return data
+
+
+# ==========================================
+# TOKEN DISCOVERY
+# ==========================================
+
 def get_tokens():
+
     sources = [
         f"{DEX}/token-profiles/latest/v1",
         f"{DEX}/token-boosts/latest/v1",
@@ -75,104 +145,115 @@ def get_tokens():
         try:
             data = get_json(url)
 
-            if isinstance(data, list):
-                for item in data:
-                    if item.get("chainId") == "solana":
-                        address = item.get("tokenAddress")
-                        if address:
-                            found[address] = item
+            if not isinstance(data, list):
+                continue
+
+            for item in data:
+
+                if item.get("chainId") != "solana":
+                    continue
+
+                address = item.get("tokenAddress")
+
+                if address:
+                    found[address] = item
 
         except Exception as error:
-            print(f"Source error: {error}")
+            print("Discovery error:", error)
 
-    print(f"Total unique Solana candidates: {len(found)}")
+    print(
+        "Unique Solana candidates:",
+        len(found)
+    )
+
     return list(found.values())[:MAX_CANDIDATES]
 
 
-def helius_transactions(address, limit=100):
-    if not HELIUS_API_KEY:
-        raise RuntimeError("HELIUS_API_KEY missing")
-
-    url = (
-        f"{HELIUS_TX}/addresses/{address}/transactions"
-        f"?api-key={HELIUS_API_KEY}&limit={limit}"
-    )
-
-    response = session.get(url, timeout=30)
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not isinstance(data, list):
-        raise RuntimeError("Unexpected Helius transaction response")
-
-    return data
-
+# ==========================================
+# ANTI-BUNDLE / ANTI-CLUSTER
+# ==========================================
 
 def anti_bundle_cluster(pair_address, mint):
-    """
-    Heuristic screening:
-    - Looks at swaps involving the liquidity pool.
-    - Groups buyers purchasing in the same slot.
-    - Checks recent SOL funding sources for sampled buyers.
-    - Does not prove common ownership or guarantee no bundles.
-    """
 
     if not HELIUS_API_KEY:
         return "UNKNOWN", "Helius API key missing"
 
     try:
-        transactions = helius_transactions(pair_address, 100)
+
+        transactions = helius_transactions(
+            pair_address,
+            100
+        )
 
         buyers = {}
         slot_buyers = defaultdict(set)
 
         for tx in transactions:
+
             if tx.get("type") != "SWAP":
                 continue
 
             slot = tx.get("slot")
 
             for transfer in tx.get("tokenTransfers", []):
+
                 if transfer.get("mint") != mint:
                     continue
 
                 buyer = transfer.get("toUserAccount")
 
-                if not buyer or buyer == pair_address:
+                if not buyer:
                     continue
 
-                buyers[buyer] = tx
+                buyers[buyer] = True
 
                 if slot is not None:
                     slot_buyers[slot].add(buyer)
 
-        if len(buyers) < 5:
+        if len(buyers) < MIN_IDENTIFIED_BUYERS:
             return (
                 "UNKNOWN",
-                "Not enough identifiable buyers to assess bundling reliably"
+                "Not enough identifiable buyers"
             )
 
-        # Same-slot coordinated buying signal.
-        same_slot_groups = [
-            group for group in slot_buyers.values()
+        same_slot = [
+            group
+            for group in slot_buyers.values()
             if len(group) >= 3
         ]
 
-        # Check funding relationships for a sample of buyers.
         funder_recipients = defaultdict(set)
 
-        sampled_buyers = list(buyers.keys())[:MAX_BUYERS_TO_CHECK]
+        sampled = list(buyers.keys())[
+            :MAX_BUYERS_TO_CHECK
+        ]
 
-        for buyer in sampled_buyers:
+        for buyer in sampled:
+
             try:
-                history = helius_transactions(buyer, 30)
+
+                history = helius_transactions(
+                    buyer,
+                    30
+                )
 
                 for tx in history:
-                    for transfer in tx.get("nativeTransfers", []):
-                        recipient = transfer.get("toUserAccount")
-                        sender = transfer.get("fromUserAccount")
-                        amount = transfer.get("amount", 0)
+
+                    for transfer in tx.get(
+                        "nativeTransfers", []
+                    ):
+
+                        sender = transfer.get(
+                            "fromUserAccount"
+                        )
+
+                        recipient = transfer.get(
+                            "toUserAccount"
+                        )
+
+                        amount = transfer.get(
+                            "amount", 0
+                        )
 
                         if (
                             recipient == buyer
@@ -180,69 +261,206 @@ def anti_bundle_cluster(pair_address, mint):
                             and sender != buyer
                             and amount >= 10000000
                         ):
-                            funder_recipients[sender].add(buyer)
+
+                            funder_recipients[
+                                sender
+                            ].add(buyer)
 
             except Exception as error:
-                print(f"Buyer history unavailable: {error}")
+                print(
+                    "Wallet history error:",
+                    str(error)[:100]
+                )
 
         common_funders = [
-            (funder, recipients)
-            for funder, recipients in funder_recipients.items()
-            if len(recipients) >= 3
+            group
+            for group in funder_recipients.values()
+            if len(group) >= 3
         ]
 
-        if same_slot_groups:
-            largest_group = max(len(x) for x in same_slot_groups)
+        if same_slot:
+
+            largest = max(
+                len(group)
+                for group in same_slot
+            )
 
             return (
                 "REJECT",
-                f"Possible bundle: {largest_group} buyers purchased in the same slot"
+                f"Possible coordinated buying: {largest} buyers in one slot"
             )
 
         if common_funders:
-            largest_group = max(
-                len(recipients)
-                for _, recipients in common_funders
+
+            largest = max(
+                len(group)
+                for group in common_funders
             )
 
             return (
                 "REJECT",
-                f"Possible wallet cluster: common funder connected to {largest_group} sampled buyers"
+                f"Possible common funding cluster: {largest} wallets"
             )
 
         return (
             "PASS",
-            f"No strong bundle/cluster signal in sampled data. Buyers checked: {len(sampled_buyers)}"
+            f"No strong cluster signal in sampled data. Checked {len(sampled)} wallets"
         )
 
     except Exception as error:
-        print(f"Anti-bundle check error: {error}")
+
+        print(
+            "Anti-bundle error:",
+            str(error)[:150]
+        )
 
         return (
             "UNKNOWN",
-            "Could not verify bundle/cluster history: " + str(error)[:180]
+            "Bundle verification unavailable"
         )
 
 
-def analyze_risk(address):
+# ==========================================
+# BUYING ACTIVITY / WHALE CHECK
+# ==========================================
+
+def analyze_buying_activity(
+    pair_address,
+    mint,
+    token_price
+):
+
+    result = {
+        "buyers": 0,
+        "whales": 0,
+        "largest_buy": 0,
+        "wallets": [],
+        "status": "NOT VERIFIED"
+    }
+
     try:
-        response = session.get(
-            f"{RUGCHECK}/v1/tokens/{address}/report/summary",
-            timeout=20
+
+        transactions = helius_transactions(
+            pair_address,
+            100
         )
+
+        buyers = {}
+        whale_count = 0
+        largest_buy = 0
+
+        for tx in transactions:
+
+            if tx.get("type") != "SWAP":
+                continue
+
+            buyer = None
+            token_amount = 0
+
+            for transfer in tx.get(
+                "tokenTransfers", []
+            ):
+
+                if transfer.get("mint") != mint:
+                    continue
+
+                buyer = transfer.get(
+                    "toUserAccount"
+                )
+
+                try:
+                    token_amount = float(
+                        transfer.get("tokenAmount", 0)
+                    )
+                except (TypeError, ValueError):
+                    token_amount = 0
+
+            if not buyer or token_amount <= 0:
+                continue
+
+            estimated_usd = (
+                token_amount * token_price
+            )
+
+            buyers[buyer] = estimated_usd
+
+            if estimated_usd >= WHALE_BUY_USD:
+                whale_count += 1
+
+            largest_buy = max(
+                largest_buy,
+                estimated_usd
+            )
+
+        result["buyers"] = len(buyers)
+        result["whales"] = whale_count
+        result["largest_buy"] = largest_buy
+        result["wallets"] = list(buyers.keys())
+
+        return result
+
+    except Exception as error:
+
+        print(
+            "Buying activity error:",
+            str(error)[:150]
+        )
+
+        return result
+
+
+# ==========================================
+# SMART MONEY CHECK
+# ==========================================
+
+def smart_money_status():
+
+    # Ba za mu kira wallet Smart Money ba
+    # sai an tabbatar da tarihin cinikinsa,
+    # ribarsa da asarar da ya yi.
+
+    return (
+        "NOT VERIFIED",
+        "Wallet profitability history is not yet verified"
+    )
+
+
+# ==========================================
+# RUGCHECK
+# ==========================================
+
+def analyze_risk(mint):
+
+    try:
+
+        response = session.get(
+            f"{RUGCHECK}/v1/tokens/{mint}/report/summary",
+            timeout=25
+        )
+
         response.raise_for_status()
 
         report = response.json()
 
-        score = report.get("score_normalised")
+        score = report.get(
+            "score_normalised"
+        )
+
         risks = report.get("risks") or []
-        lp_locked = report.get("lpLockedPct")
+
+        lp_locked = report.get(
+            "lpLockedPct"
+        )
 
         if score is None:
-            score_text = "Not available"
+
+            score_text = "Unavailable"
             level = "UNKNOWN"
+
         else:
+
             score_text = f"{score}/100"
+
             level = (
                 "HIGH RISK" if score >= 50
                 else "CAUTION" if score >= 21
@@ -250,40 +468,53 @@ def analyze_risk(address):
             )
 
         risk_names = [
-            item.get("name", "Unknown risk")
+            item.get("name", "Unknown")
             for item in risks[:5]
         ]
 
         risk_text = "\n".join(
-            f"• {name}" for name in risk_names
-        ) or "No risks listed by RugCheck"
+            f"• {name}"
+            for name in risk_names
+        ) or "No listed risks"
 
         lp_text = (
             f"{lp_locked}%"
             if lp_locked is not None
-            else "Not available"
+            else "Unavailable"
         )
 
-        return score_text, level, risk_text, lp_text
+        return (
+            score_text,
+            level,
+            risk_text,
+            lp_text
+        )
 
     except Exception as error:
-        print(f"RugCheck error: {error}")
+
+        print("RugCheck error:", error)
 
         return (
             "Not checked",
             "UNKNOWN",
             "RugCheck unavailable",
-            "Not available"
+            "Unavailable"
         )
 
 
+# ==========================================
+# HOLDER SNAPSHOT
+# ==========================================
+
 def analyze_holders(mint):
+
     if not HELIUS_API_KEY:
-        return "API key missing", "Not available"
+        return "Unavailable", "Not available"
 
     try:
+
         response = session.post(
-            f"{HELIUS_RPC}?api-key={HELIUS_API_KEY}",
+            f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}",
             json={
                 "jsonrpc": "2.0",
                 "id": "baffa-holder-scan",
@@ -295,10 +526,11 @@ def analyze_holders(mint):
                     "mint": mint
                 }
             },
-            timeout=25
+            timeout=30
         )
 
         response.raise_for_status()
+
         payload = response.json()
 
         if payload.get("error"):
@@ -309,28 +541,35 @@ def analyze_holders(mint):
         ).get("token_accounts") or []
 
         if not accounts:
-            return "No accounts returned", "Not available"
+            return "No accounts returned", "Unavailable"
 
-        def raw_amount(account):
+        def amount(account):
             try:
                 return int(account.get("amount", 0))
-            except (TypeError, ValueError):
+            except (ValueError, TypeError):
                 return 0
 
-        accounts.sort(key=raw_amount, reverse=True)
+        accounts.sort(
+            key=amount,
+            reverse=True
+        )
 
         lines = []
 
         for account in accounts[:5]:
-            owner = account.get("owner") or "Unknown"
 
-            short_owner = (
-                owner if len(owner) <= 18
-                else owner[:8] + "..." + owner[-5:]
+            owner = account.get(
+                "owner", "Unknown"
+            )
+
+            short = (
+                owner[:8] + "..." + owner[-5:]
+                if len(owner) > 18
+                else owner
             )
 
             lines.append(
-                f"• {short_owner}: {raw_amount(account):,} raw units"
+                f"• {short}: {amount(account):,} raw units"
             )
 
         return (
@@ -339,40 +578,64 @@ def analyze_holders(mint):
         )
 
     except Exception as error:
-        print(f"Helius holder error: {error}")
-        return "Helius unavailable", "Not available"
 
+        print("Holder error:", error)
+
+        return (
+            "Helius unavailable",
+            "Not available"
+        )
+
+
+# ==========================================
+# MAIN SCANNER
+# ==========================================
 
 def scan():
+
     seen = load_seen()
+
     tokens = get_tokens()
+
     alerts_sent = 0
 
-    print(f"Scanning {len(tokens)} Solana candidates")
+    print(
+        "Starting BAFFA SOLANA RADER scan"
+    )
+
+    print(
+        f"Market cap range: ${MIN_MARKET_CAP:,} - ${MAX_MARKET_CAP:,}"
+    )
 
     for token in tokens:
 
         if alerts_sent >= MAX_ALERTS_PER_SCAN:
             break
 
-        address = token.get("tokenAddress")
+        mint = token.get("tokenAddress")
 
-        if not address or address in seen:
+        if not mint or mint in seen:
             continue
 
         try:
+
             response = session.get(
-                f"{DEX}/latest/dex/tokens/{address}",
-                timeout=20
+                f"{DEX}/latest/dex/tokens/{mint}",
+                timeout=25
             )
+
             response.raise_for_status()
 
-            pairs = response.json().get("pairs") or []
+            pairs = (
+                response.json().get("pairs") or []
+            )
 
             pairs = [
-                pair for pair in pairs
-                if pair.get("chainId") == "solana"
-                and (pair.get("liquidity") or {}).get("usd", 0) >= 8000
+                p for p in pairs
+                if p.get("chainId") == "solana"
+                and (
+                    p.get("liquidity") or {}
+                ).get("usd", 0) >= MIN_LIQUIDITY
             ]
 
             if not pairs:
@@ -395,6 +658,17 @@ def scan():
                 or 0
             )
 
+            # STRICT MARKET CAP LIMIT
+            if not (
+                MIN_MARKET_CAP
+                <= market_cap
+                <= MAX_MARKET_CAP
+            ):
+                print(
+                    f"Rejected {mint}: Market cap ${market_cap:,.0f}"
+                )
+                continue
+
             volume = (
                 pair.get("volume") or {}
             ).get("m5", 0)
@@ -406,7 +680,9 @@ def scan():
             buys = txns.get("buys", 0)
             sells = txns.get("sells", 0)
 
-            created = pair.get("pairCreatedAt")
+            created = pair.get(
+                "pairCreatedAt"
+            )
 
             if not created:
                 continue
@@ -415,113 +691,176 @@ def scan():
                 time.time() * 1000 - created
             ) / 3600000
 
-            if not (10000 <= market_cap <= 500000):
+            if not (
+                1 <= age <= MAX_TOKEN_AGE_HOURS
+            ):
                 continue
 
-            if not (1 <= age <= 720):
+            if buys < MIN_BUYS_5M:
                 continue
 
-            if buys < 5 or buys <= sells:
+            if buys <= sells:
                 continue
 
-            if volume < 1500:
+            if volume < MIN_VOLUME_5M:
                 continue
 
             base = pair.get("baseToken") or {}
-            name = base.get("name", "Unknown")
-            symbol = base.get("symbol", "Unknown")
+
+            name = base.get(
+                "name", "Unknown"
+            )
+
+            symbol = base.get(
+                "symbol", "Unknown"
+            )
+
             chart = pair.get("url", "")
-            pair_address = pair.get("pairAddress")
+
+            pair_address = pair.get(
+                "pairAddress"
+            )
 
             if not pair_address:
-                print(f"Skipping {symbol}: no pool address")
                 continue
 
-            # ANTI-BUNDLE + ANTI-CLUSTER SCREENING
-            bundle_status, bundle_details = anti_bundle_cluster(
-                pair_address,
-                address
+            try:
+                token_price = float(
+                    pair.get("priceUsd") or 0
+                )
+            except (ValueError, TypeError):
+                token_price = 0
+
+            if token_price <= 0:
+                continue
+
+            # ANTI-BUNDLE
+            bundle_status, bundle_details = (
+                anti_bundle_cluster(
+                    pair_address,
+                    mint
+                )
             )
 
             print(
-                f"Bundle check {symbol}: "
-                f"{bundle_status} - {bundle_details}"
+                f"{symbol}: Bundle={bundle_status}"
             )
 
-            # Strict rule: do not alert if rejected OR unverified.
+            # Strict: unverified or rejected tokens
+            # will not receive an alert.
             if bundle_status != "PASS":
-                print(f"Rejected/skipped: {symbol}")
                 continue
+
+            # BUYING ACTIVITY
+            activity = analyze_buying_activity(
+                pair_address,
+                mint,
+                token_price
+            )
+
+            # SMART MONEY
+            smart_status, smart_details = (
+                smart_money_status()
+            )
 
             fast_message = (
                 "⚡ BAFFA FAST ALERT ⚡\n\n"
                 f"Token: {name} ({symbol})\n"
-                f"Mint: {address}\n"
+                f"Mint: {mint}\n\n"
                 f"Market Cap/FDV: ${market_cap:,.0f}\n"
                 f"Liquidity: ${liquidity:,.0f}\n"
-                f"Age: {age:.1f} hours\n"
+                f"Age: {age:.1f} hours\n\n"
                 f"5m Buys: {buys}\n"
                 f"5m Sells: {sells}\n"
                 f"5m Volume: ${volume:,.0f}\n\n"
+                "🐋 BUYING ACTIVITY\n"
+                f"Identified buyers: {activity['buyers']}\n"
+                f"Possible whale buys: {activity['whales']}\n"
+                f"Largest estimated buy: ${activity['largest_buy']:,.0f}\n\n"
+                "🧠 SMART MONEY\n"
+                f"Status: {smart_status}\n"
+                f"{smart_details}\n\n"
                 "🛡️ ANTI-BUNDLE / CLUSTER\n"
                 f"Status: {bundle_status}\n"
-                f"Details: {bundle_details}\n\n"
+                f"{bundle_details}\n\n"
                 f"Chart: {chart}\n\n"
-                "⏳ Full report follows.\n"
                 "⚠️ Research only. Not a buy guarantee."
             )
 
             send_message(fast_message)
+
             alerts_sent += 1
 
-            print(f"FAST ALERT sent: {symbol}")
+            print(
+                f"FAST ALERT sent: {symbol}"
+            )
 
-            score, level, risk_text, lp_text = analyze_risk(address)
-            holder_count, top_holders = analyze_holders(address)
+            # FULL REPORT
+            score, level, risk_text, lp_text = (
+                analyze_risk(mint)
+            )
 
-            detail_message = (
+            holder_count, top_holders = (
+                analyze_holders(mint)
+            )
+
+            full_message = (
                 "🔎 BAFFA FULL TOKEN REPORT 🔎\n\n"
                 f"Token: {name} ({symbol})\n"
-                f"Mint: {address}\n"
+                f"Mint: {mint}\n\n"
                 f"Market Cap/FDV: ${market_cap:,.0f}\n"
                 f"Liquidity: ${liquidity:,.0f}\n"
-                f"Age: {age:.1f} hours\n"
+                f"Age: {age:.1f} hours\n\n"
                 f"5m Buys: {buys}\n"
                 f"5m Sells: {sells}\n"
                 f"5m Volume: ${volume:,.0f}\n\n"
+                "🐋 WHALE ACTIVITY\n"
+                f"Possible whale buys: {activity['whales']}\n"
+                f"Largest estimated buy: ${activity['largest_buy']:,.0f}\n\n"
+                "🧠 SMART MONEY\n"
+                f"Status: {smart_status}\n"
+                f"{smart_details}\n\n"
                 "🛡️ ANTI-BUNDLE / CLUSTER\n"
                 f"Status: {bundle_status}\n"
-                f"Details: {bundle_details}\n\n"
-                "🐋 HELIUS HOLDER SNAPSHOT\n"
-                f"Holder accounts: {holder_count}\n"
-                f"Largest accounts:\n{top_holders}\n\n"
+                f"{bundle_details}\n\n"
+                "👥 HOLDER SNAPSHOT\n"
+                f"Accounts: {holder_count}\n"
+                f"Top accounts:\n{top_holders}\n\n"
                 "🛡️ RUGCHECK\n"
                 f"Risk Score: {score}\n"
                 f"Risk Level: {level}\n"
                 f"LP Locked: {lp_text}\n"
-                f"Detected Risks:\n{risk_text}\n\n"
+                f"Risks:\n{risk_text}\n\n"
                 f"Chart: {chart}\n\n"
-                "⚠️ IMPORTANT:\n"
-                "This screening is heuristic, not proof of clean ownership.\n"
-                "Holder balances do not prove smart-money buying.\n"
+                "IMPORTANT:\n"
+                "Whale amounts are estimates from available token transfers.\n"
+                "Smart Money profitability is not yet verified.\n"
+                "Bundle screening is heuristic, not proof.\n"
                 "No signal guarantees profit or safety."
             )
 
-            send_message(detail_message)
+            send_message(full_message)
 
-            print(f"FULL REPORT sent: {symbol}")
+            print(
+                f"FULL REPORT sent: {symbol}"
+            )
 
-            seen.add(address)
+            seen.add(mint)
             save_seen(seen)
 
             time.sleep(1)
 
         except Exception as error:
-            print(f"Token scan error for {address}: {error}")
+
+            print(
+                f"Token error {mint}: {str(error)[:200]}"
+            )
 
     save_seen(seen)
 
-    print(f"Scan finished. Alerts sent: {alerts_sent}")
+    print(
+        f"SCAN FINISHED. Alerts sent: {alerts_sent}"
+    )
 
 
 if __name__ == "__main__":
