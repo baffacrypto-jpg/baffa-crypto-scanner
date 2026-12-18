@@ -1,27 +1,28 @@
 import os
 import json
 import time
+import base64
+import struct
 import requests
 from pathlib import Path
 from collections import defaultdict
 
-# ==========================================
-# BAFFA SOLANA RADER
-# ==========================================
+# =========================================================
+# BAFFA SOLANA RADER - STRICT RUG SHIELD
+# =========================================================
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 HELIUS_API_KEY = os.getenv("HELIUS_API_KEY")
 
-if not BOT_TOKEN or not CHAT_ID:
-    raise RuntimeError("Missing Telegram settings")
+if not BOT_TOKEN or not CHAT_ID or not HELIUS_API_KEY:
+    raise RuntimeError("Missing Telegram or Helius settings")
 
 TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DEX = "https://api.dexscreener.com"
-GECKO = "https://api.geckoterminal.com/api/v2"
-JUPITER = "https://api.jup.ag/tokens/v2"
-HELIUS_TX = "https://api.helius.xyz/v0"
 RUGCHECK = "https://api.rugcheck.xyz"
+RPC = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
+HELIUS_TX = "https://api.helius.xyz/v0"
 
 STATE_FILE = Path("seen_tokens.json")
 
@@ -29,60 +30,151 @@ STATE_FILE = Path("seen_tokens.json")
 MIN_MARKET_CAP = 5000
 MAX_MARKET_CAP = 100000
 
-# SCANNER
-MAX_ALERTS_PER_SCAN = 8
-MAX_CANDIDATES = 300
+# TOKEN AGE
+MIN_TOKEN_AGE_HOURS = 5
+MAX_TOKEN_AGE_HOURS = 720
+
+# MARKET FILTERS
 MIN_LIQUIDITY = 8000
 MIN_VOLUME_5M = 1500
 MIN_BUYS_5M = 5
-MAX_TOKEN_AGE_HOURS = 720
 
-# WHALE ESTIMATE
-WHALE_BUY_USD = 2000
+# SCANNER
+MAX_ALERTS_PER_SCAN = 8
+MAX_CANDIDATES = 150
 
-# ANTI-CLUSTER
-MIN_IDENTIFIED_BUYERS = 5
-MAX_BUYERS_TO_CHECK = 12
+# RUG SHIELD
+MIN_LP_LOCKED_PCT = 95
+MAX_SINGLE_HOLDER_PCT = 20
+MAX_TOP10_HOLDERS_PCT = 50
+
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+
+BURN_ADDRESSES = {
+    "11111111111111111111111111111111",
+    "1nc1nerator1111111111111111111111111111111",
+}
 
 session = requests.Session()
 session.headers.update({
-    "User-Agent": "BAFFA-SOLANA-RADER/3.0"
+    "User-Agent": "BAFFA-SOLANA-RADER/4.0"
 })
 
 
-# ==========================================
+# =========================================================
+# HTTP WITH RETRIES
+# =========================================================
+
+def http_json(method, url, **kwargs):
+
+    for attempt in range(3):
+
+        try:
+
+            response = session.request(
+                method,
+                url,
+                timeout=30,
+                **kwargs
+            )
+
+            if response.status_code == 429:
+
+                wait = int(
+                    response.headers.get(
+                        "Retry-After",
+                        3 + attempt * 5
+                    )
+                )
+
+                time.sleep(min(wait, 20))
+                continue
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            if not isinstance(data, (dict, list)):
+                raise RuntimeError("Unexpected API response")
+
+            return data
+
+        except Exception:
+
+            if attempt == 2:
+                raise
+
+            time.sleep(2 + attempt * 3)
+
+    raise RuntimeError("API unavailable")
+
+
+# =========================================================
+# SOLANA RPC
+# =========================================================
+
+def rpc(method, params):
+
+    data = http_json(
+        "POST",
+        RPC,
+        json={
+            "jsonrpc": "2.0",
+            "id": "baffa-rader",
+            "method": method,
+            "params": params
+        }
+    )
+
+    if data.get("error") or "result" not in data:
+
+        raise RuntimeError(
+            f"RPC {method} failed"
+        )
+
+    return data["result"]
+
+
+# =========================================================
 # TELEGRAM
-# ==========================================
+# =========================================================
 
 def send_message(message):
 
-    response = session.post(
+    data = http_json(
+        "POST",
         f"{TG}/sendMessage",
         json={
             "chat_id": CHAT_ID,
             "text": message,
             "disable_web_page_preview": True
-        },
-        timeout=25
+        }
     )
 
-    response.raise_for_status()
-
-    if not response.json().get("ok"):
-        raise RuntimeError("Telegram message failed")
+    if not data.get("ok"):
+        raise RuntimeError("Telegram send failed")
 
 
-# ==========================================
+# =========================================================
 # SEEN TOKENS
-# ==========================================
+# =========================================================
 
 def load_seen():
 
     try:
+
         if STATE_FILE.exists():
-            return set(json.loads(STATE_FILE.read_text()))
+
+            return set(
+                json.loads(
+                    STATE_FILE.read_text()
+                )
+            )
+
     except Exception as error:
-        print("State error:", error)
+
+        print("Seen-state error:", error)
 
     return set()
 
@@ -94,747 +186,659 @@ def save_seen(seen):
     )
 
 
-# ==========================================
-# HTTP
-# ==========================================
-
-def get_json(url):
-
-    response = session.get(
-        url,
-        timeout=25
-    )
-
-    response.raise_for_status()
-
-    return response.json()
-
-
-def helius_transactions(address, limit=100):
-
-    if not HELIUS_API_KEY:
-        raise RuntimeError("Helius API key missing")
-
-    url = (
-        f"{HELIUS_TX}/addresses/{address}/transactions"
-        f"?api-key={HELIUS_API_KEY}&limit={limit}"
-    )
-
-    response = session.get(
-        url,
-        timeout=30
-    )
-
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not isinstance(data, list):
-        raise RuntimeError("Invalid Helius response")
-
-    return data
-
-
-# ==========================================
+# =========================================================
 # TOKEN DISCOVERY
-# ==========================================
+# =========================================================
 
-def get_tokens():
+def discover_tokens():
 
     found = {}
 
-    def add_token(address, source):
+    urls = [
 
-        if not address:
-            return
-
-        if not isinstance(address, str):
-            return
-
-        if address in found:
-            found[address]["sources"].add(source)
-        else:
-            found[address] = {
-                "chainId": "solana",
-                "tokenAddress": address,
-                "sources": {source}
-            }
-
-    # DEXSCREENER
-    dex_sources = [
         f"{DEX}/token-profiles/latest/v1",
+
         f"{DEX}/token-boosts/latest/v1",
-        f"{DEX}/token-boosts/top/v1"
+
+        f"{DEX}/token-boosts/top/v1",
+
     ]
 
-    for url in dex_sources:
+    for url in urls:
 
         try:
 
-            data = get_json(url)
-
-            if not isinstance(data, list):
-                continue
-
-            for item in data:
-
-                if item.get("chainId") == "solana":
-
-                    add_token(
-                        item.get("tokenAddress"),
-                        "DexScreener"
-                    )
-
-        except Exception as error:
-
-            print(
-                "DexScreener error:",
-                str(error)[:120]
-            )
-
-    # GECKOTERMINAL
-    gecko_sources = [
-        f"{GECKO}/networks/solana/new_pools?include=base_token",
-        f"{GECKO}/networks/solana/trending_pools?include=base_token"
-    ]
-
-    for url in gecko_sources:
-
-        try:
-
-            response = session.get(
-                url,
-                headers={
-                    "Accept": "application/json;version=20230302"
-                },
-                timeout=25
-            )
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            for item in data.get("included", []):
-
-                if item.get("type") != "token":
-                    continue
-
-                token_id = item.get("id", "")
-
-                if token_id.startswith("solana_"):
-
-                    add_token(
-                        token_id.replace("solana_", "", 1),
-                        "GeckoTerminal"
-                    )
-
-            # Also inspect pool relationships
-            for pool in data.get("data", []):
-
-                relationships = pool.get(
-                    "relationships", {}
-                )
-
-                base = relationships.get(
-                    "base_token", {}
-                ).get("data") or {}
-
-                token_id = base.get("id", "")
-
-                if token_id.startswith("solana_"):
-
-                    add_token(
-                        token_id.replace("solana_", "", 1),
-                        "GeckoTerminal"
-                    )
-
-        except Exception as error:
-
-            print(
-                "GeckoTerminal error:",
-                str(error)[:120]
-            )
-
-    # JUPITER RECENT AND TRENDING
-    jupiter_sources = [
-        f"{JUPITER}/recent",
-        f"{JUPITER}/toptrending/5m",
-        f"{JUPITER}/toptraded/5m"
-    ]
-
-    for url in jupiter_sources:
-
-        try:
-
-            # Keyless Jupiter requests have a low rate limit.
-            time.sleep(2.2)
-
-            response = session.get(
-                url,
-                timeout=25
-            )
-
-            response.raise_for_status()
-
-            data = response.json()
+            data = http_json("GET", url)
 
             if isinstance(data, list):
 
                 for item in data:
 
-                    add_token(
-                        item.get("id"),
-                        "Jupiter"
-                    )
+                    if (
+                        item.get("chainId") == "solana"
+                        and item.get("tokenAddress")
+                    ):
+
+                        found[item["tokenAddress"]] = True
 
         except Exception as error:
 
             print(
-                "Jupiter discovery error:",
+                "Discovery error:",
                 str(error)[:120]
             )
 
     print(
-        "Unique Solana candidates from all sources:",
+        "Unique Solana candidates:",
         len(found)
     )
 
-    return list(found.values())[:MAX_CANDIDATES]
+    return list(found)[:MAX_CANDIDATES]
 
 
-# ==========================================
-# ANTI-BUNDLE / CLUSTER
-# ==========================================
+# =========================================================
+# HELIUS TRANSACTIONS
+# =========================================================
 
-def anti_bundle_cluster(pair_address, mint):
+def helius_transactions(address, limit=100):
 
-    if not HELIUS_API_KEY:
-        return "UNKNOWN", "Helius API key missing"
+    url = (
+        f"{HELIUS_TX}/addresses/{address}/transactions"
+    )
 
-    try:
-
-        transactions = helius_transactions(
-            pair_address,
-            100
-        )
-
-        buyers = {}
-        slot_buyers = defaultdict(set)
-
-        for tx in transactions:
-
-            if tx.get("type") != "SWAP":
-                continue
-
-            slot = tx.get("slot")
-
-            for transfer in tx.get("tokenTransfers", []):
-
-                if transfer.get("mint") != mint:
-                    continue
-
-                buyer = transfer.get("toUserAccount")
-
-                if not buyer:
-                    continue
-
-                buyers[buyer] = True
-
-                if slot is not None:
-                    slot_buyers[slot].add(buyer)
-
-        if len(buyers) < MIN_IDENTIFIED_BUYERS:
-
-            return (
-                "UNKNOWN",
-                "Not enough identifiable buyers"
-            )
-
-        same_slot = [
-            group
-            for group in slot_buyers.values()
-            if len(group) >= 3
-        ]
-
-        funder_recipients = defaultdict(set)
-
-        sampled = list(buyers.keys())[
-            :MAX_BUYERS_TO_CHECK
-        ]
-
-        for buyer in sampled:
-
-            try:
-
-                history = helius_transactions(
-                    buyer,
-                    30
-                )
-
-                for tx in history:
-
-                    for transfer in tx.get(
-                        "nativeTransfers", []
-                    ):
-
-                        sender = transfer.get(
-                            "fromUserAccount"
-                        )
-
-                        recipient = transfer.get(
-                            "toUserAccount"
-                        )
-
-                        amount = transfer.get(
-                            "amount", 0
-                        )
-
-                        if (
-                            recipient == buyer
-                            and sender
-                            and sender != buyer
-                            and amount >= 10000000
-                        ):
-
-                            funder_recipients[
-                                sender
-                            ].add(buyer)
-
-            except Exception as error:
-
-                print(
-                    "Wallet history error:",
-                    str(error)[:100]
-                )
-
-        common_funders = [
-            group
-            for group in funder_recipients.values()
-            if len(group) >= 3
-        ]
-
-        if same_slot:
-
-            largest = max(
-                len(group)
-                for group in same_slot
-            )
-
-            return (
-                "REJECT",
-                f"Possible coordinated buying: {largest} buyers in one slot"
-            )
-
-        if common_funders:
-
-            largest = max(
-                len(group)
-                for group in common_funders
-            )
-
-            return (
-                "REJECT",
-                f"Possible common funding cluster: {largest} wallets"
-            )
-
-        return (
-            "PASS",
-            f"No strong cluster signal in sampled data. Checked {len(sampled)} wallets"
-        )
-
-    except Exception as error:
-
-        print(
-            "Anti-bundle error:",
-            str(error)[:150]
-        )
-
-        return (
-            "UNKNOWN",
-            "Bundle verification unavailable"
-        )
-
-
-# ==========================================
-# BUYING ACTIVITY
-# ==========================================
-
-def analyze_buying_activity(
-    pair_address,
-    mint,
-    token_price
-):
-
-    result = {
-        "buyers": 0,
-        "whales": 0,
-        "largest_buy": 0
-    }
-
-    try:
-
-        transactions = helius_transactions(
-            pair_address,
-            100
-        )
-
-        buyers = {}
-        whale_count = 0
-        largest_buy = 0
-
-        for tx in transactions:
-
-            if tx.get("type") != "SWAP":
-                continue
-
-            buyer = None
-            token_amount = 0
-
-            for transfer in tx.get(
-                "tokenTransfers", []
-            ):
-
-                if transfer.get("mint") != mint:
-                    continue
-
-                buyer = transfer.get(
-                    "toUserAccount"
-                )
-
-                try:
-
-                    token_amount = float(
-                        transfer.get("tokenAmount", 0)
-                    )
-
-                except (TypeError, ValueError):
-
-                    token_amount = 0
-
-            if not buyer or token_amount <= 0:
-                continue
-
-            estimated_usd = (
-                token_amount * token_price
-            )
-
-            buyers[buyer] = estimated_usd
-
-            if estimated_usd >= WHALE_BUY_USD:
-                whale_count += 1
-
-            largest_buy = max(
-                largest_buy,
-                estimated_usd
-            )
-
-        result["buyers"] = len(buyers)
-        result["whales"] = whale_count
-        result["largest_buy"] = largest_buy
-
-        return result
-
-    except Exception as error:
-
-        print(
-            "Buying activity error:",
-            str(error)[:150]
-        )
-
-        return result
-
-
-# ==========================================
-# SMART MONEY
-# ==========================================
-
-def smart_money_status():
-
-    return (
-        "NOT VERIFIED",
-        "Wallet profitability history is not yet verified"
+    return http_json(
+        "GET",
+        url,
+        params={
+            "api-key": HELIUS_API_KEY,
+            "limit": limit
+        }
     )
 
 
-# ==========================================
-# RUGCHECK
-# ==========================================
+# =========================================================
+# MINT ACCOUNT
+# =========================================================
 
-def analyze_risk(mint):
+def mint_account(mint):
 
-    try:
+    result = rpc(
+        "getAccountInfo",
+        [
+            mint,
+            {
+                "encoding": "base64",
+                "commitment": "confirmed"
+            }
+        ]
+    )
 
-        response = session.get(
-            f"{RUGCHECK}/v1/tokens/{mint}/report/summary",
-            timeout=25
-        )
+    value = result.get("value")
 
-        response.raise_for_status()
+    if not value or not value.get("data"):
 
-        report = response.json()
+        raise RuntimeError("Mint account not found")
 
-        score = report.get("score_normalised")
+    raw = base64.b64decode(
+        value["data"][0]
+    )
 
-        risks = report.get("risks") or []
+    owner = value.get("owner")
 
-        lp_locked = report.get("lpLockedPct")
+    if len(raw) < 82:
 
-        if score is None:
+        raise RuntimeError("Invalid mint account")
 
-            score_text = "Unavailable"
-            level = "UNKNOWN"
+    return raw, owner
 
-        else:
 
-            score_text = f"{score}/100"
+# =========================================================
+# MINT / FREEZE AUTHORITY + TOKEN-2022
+# =========================================================
 
-            level = (
-                "HIGH RISK" if score >= 50
-                else "CAUTION" if score >= 21
-                else "LOWER RISK"
-            )
+def check_authorities_and_extensions(mint):
 
-        risk_names = [
-            item.get("name", "Unknown")
-            for item in risks[:5]
+    raw, program_owner = mint_account(mint)
+
+    mint_tag = struct.unpack(
+        "<I",
+        raw[0:4]
+    )[0]
+
+    freeze_tag = struct.unpack(
+        "<I",
+        raw[46:50]
+    )[0]
+
+    if mint_tag != 0:
+
+        return False, "Mint authority still active"
+
+    if freeze_tag != 0:
+
+        return False, "Freeze authority still active"
+
+    if program_owner == TOKEN_2022_PROGRAM:
+
+        if len(raw) > 166:
+
+            account_type = raw[165]
+            tlv = raw[166:]
+
+            if account_type != 1:
+
+                return False, "Token-2022 account type unknown"
+
+            if any(byte != 0 for byte in tlv):
+
+                return False, "Token-2022 extension detected"
+
+    elif program_owner != SPL_TOKEN_PROGRAM:
+
+        return False, "Unknown token program"
+
+    return True, "Authorities revoked; no unapproved extensions"
+
+
+# =========================================================
+# REAL TOKEN MINT AGE
+# =========================================================
+
+def mint_creation_age_hours(mint):
+
+    before = None
+    oldest = None
+
+    for _ in range(12):
+
+        params = [
+            mint,
+            {
+                "limit": 1000,
+                "commitment": "confirmed"
+            }
         ]
 
-        risk_text = "\n".join(
-            f"• {name}"
-            for name in risk_names
-        ) or "No listed risks"
+        if before:
+            params[1]["before"] = before
 
-        lp_text = (
-            f"{lp_locked}%"
-            if lp_locked is not None
-            else "Unavailable"
+        batch = rpc(
+            "getSignaturesForAddress",
+            params
         )
+
+        if not batch:
+            break
+
+        oldest = batch[-1]
+
+        if len(batch) < 1000:
+            break
+
+        before = batch[-1]["signature"]
+
+        time.sleep(0.15)
+
+    if not oldest or not oldest.get("blockTime"):
+
+        raise RuntimeError(
+            "Mint creation time unavailable"
+        )
+
+    return (
+        time.time() - int(oldest["blockTime"])
+    ) / 3600
+
+
+# =========================================================
+# RUGCHECK FULL REPORT
+# =========================================================
+
+def rugcheck_report(mint):
+
+    report = http_json(
+        "GET",
+        f"{RUGCHECK}/v1/tokens/{mint}/report"
+    )
+
+    if not isinstance(report, dict) or not report:
+
+        raise RuntimeError("RugCheck report unavailable")
+
+    return report
+
+
+def inspect_rugcheck(report):
+
+    risks = report.get("risks")
+
+    if not isinstance(risks, list):
+
+        raise RuntimeError("Risk information missing")
+
+    score = report.get("score_normalised")
+
+    if score is None:
+
+        raise RuntimeError("Risk score missing")
+
+    if float(score) >= 21:
+
+        return False, f"Risk score too high: {score}", score
+
+    dangerous = []
+
+    for risk in risks:
+
+        if not isinstance(risk, dict):
+            continue
+
+        level = str(
+            risk.get("level", "")
+        ).lower()
+
+        name = str(
+            risk.get("name", "Unknown")
+        )
+
+        if level in ("danger", "critical", "high"):
+
+            dangerous.append(name)
+
+    if dangerous:
 
         return (
-            score_text,
-            level,
-            risk_text,
-            lp_text
+            False,
+            "Danger risks: " + ", ".join(dangerous[:5]),
+            score
         )
 
-    except Exception as error:
+    lp_pct = report.get("lpLockedPct")
 
-        print("RugCheck error:", error)
+    if lp_pct is None:
+
+        raise RuntimeError("LP locked percentage unavailable")
+
+    lp_pct = float(lp_pct)
+
+    if lp_pct < MIN_LP_LOCKED_PCT:
 
         return (
-            "Not checked",
-            "UNKNOWN",
-            "RugCheck unavailable",
-            "Unavailable"
+            False,
+            f"LP locked/burned is {lp_pct:.2f}%, below 95%",
+            score
         )
 
+    return (
+        True,
+        f"LP locked/burned: {lp_pct:.2f}%",
+        score
+    )
 
-# ==========================================
-# HOLDER SNAPSHOT
-# ==========================================
 
-def analyze_holders(mint):
+# =========================================================
+# HOLDER CONCENTRATION
+# =========================================================
 
-    if not HELIUS_API_KEY:
-        return "Unavailable", "Not available"
+def holder_concentration(mint, pool_address):
 
-    try:
+    supply_info = rpc(
+        "getTokenSupply",
+        [mint, {"commitment": "confirmed"}]
+    ).get("value")
 
-        response = session.post(
-            f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}",
-            json={
-                "jsonrpc": "2.0",
-                "id": "baffa-holder-scan",
-                "method": "getTokenAccounts",
-                "params": {
-                    "page": 1,
-                    "limit": 1000,
-                    "displayOptions": {},
-                    "mint": mint
-                }
-            },
-            timeout=30
+    if not supply_info:
+
+        raise RuntimeError("Token supply unavailable")
+
+    supply = int(supply_info["amount"])
+
+    if supply <= 0:
+
+        raise RuntimeError("Invalid token supply")
+
+    largest = rpc(
+        "getTokenLargestAccounts",
+        [mint, {"commitment": "confirmed"}]
+    ).get("value")
+
+    if not isinstance(largest, list) or not largest:
+
+        raise RuntimeError("Largest accounts unavailable")
+
+    addresses = [
+        item["address"]
+        for item in largest[:20]
+        if item.get("address")
+    ]
+
+    infos = rpc(
+        "getMultipleAccounts",
+        [
+            addresses,
+            {
+                "encoding": "jsonParsed",
+                "commitment": "confirmed"
+            }
+        ]
+    ).get("value")
+
+    if not isinstance(infos, list) or len(infos) != len(addresses):
+
+        raise RuntimeError("Holder owners unavailable")
+
+    owner_amounts = defaultdict(int)
+
+    excluded = set(BURN_ADDRESSES)
+
+    if pool_address:
+        excluded.add(pool_address)
+
+    for address, info in zip(addresses, infos):
+
+        if not info:
+
+            raise RuntimeError("Top holder account missing")
+
+        parsed = (
+            info.get("data", {})
+            .get("parsed", {})
+            .get("info", {})
         )
 
-        response.raise_for_status()
+        owner = parsed.get("owner")
 
-        payload = response.json()
+        amount = (
+            parsed.get("tokenAmount", {})
+            .get("amount")
+        )
 
-        if payload.get("error"):
-            raise RuntimeError(payload["error"])
+        if not owner or amount is None:
 
-        accounts = (
-            payload.get("result") or {}
-        ).get("token_accounts") or []
+            raise RuntimeError("Holder data incomplete")
 
-        if not accounts:
+        if owner not in excluded:
 
-            return (
-                "No accounts returned",
-                "Unavailable"
+            owner_amounts[owner] += int(amount)
+
+    ranked = sorted(
+        owner_amounts.values(),
+        reverse=True
+    )
+
+    top1 = (
+        ranked[0] / supply * 100
+        if ranked else 0
+    )
+
+    top10 = (
+        sum(ranked[:10]) / supply * 100
+        if ranked else 0
+    )
+
+    if top1 > MAX_SINGLE_HOLDER_PCT:
+
+        return False, f"Top holder {top1:.2f}% exceeds 20%"
+
+    if top10 > MAX_TOP10_HOLDERS_PCT:
+
+        return False, f"Top 10 holders {top10:.2f}% exceeds 50%"
+
+    return True, f"Top holder {top1:.2f}%; Top 10 {top10:.2f}%"
+
+
+# =========================================================
+# DEVELOPER WALLET HISTORY
+# =========================================================
+
+def verify_developer_history(report, mint):
+
+    creator = report.get("creator")
+
+    if isinstance(creator, dict):
+
+        creator = (
+            creator.get("address")
+            or creator.get("owner")
+        )
+
+    if not isinstance(creator, str) or len(creator) < 30:
+
+        raise RuntimeError("Developer wallet not identified")
+
+    history = helius_transactions(
+        creator,
+        100
+    )
+
+    if not isinstance(history, list) or not history:
+
+        raise RuntimeError("Developer history unavailable")
+
+    outgoing = 0
+
+    for tx in history:
+
+        for transfer in tx.get("tokenTransfers", []):
+
+            if (
+                transfer.get("mint") == mint
+                and transfer.get("fromUserAccount") == creator
+            ):
+
+                outgoing += 1
+
+    if outgoing:
+
+        raise RuntimeError(
+            f"Developer has {outgoing} outgoing token transfers"
+        )
+
+    return (
+        f"Developer history checked: {len(history)} transactions"
+    )
+
+
+# =========================================================
+# ANTI-BUNDLE / ANTI-CLUSTER
+# =========================================================
+
+def anti_bundle_cluster(pair_address, mint):
+
+    transactions = helius_transactions(
+        pair_address,
+        100
+    )
+
+    buyers = defaultdict(set)
+    slot_buyers = defaultdict(set)
+
+    for tx in transactions:
+
+        if tx.get("type") != "SWAP":
+            continue
+
+        slot = tx.get("slot")
+
+        for transfer in tx.get("tokenTransfers", []):
+
+            if transfer.get("mint") != mint:
+                continue
+
+            buyer = transfer.get("toUserAccount")
+
+            if buyer:
+
+                buyers[buyer].add(
+                    tx.get("signature", "")
+                )
+
+                if slot is not None:
+
+                    slot_buyers[slot].add(buyer)
+
+    if len(buyers) < 5:
+
+        raise RuntimeError(
+            "Not enough identifiable buyers"
+        )
+
+    if any(
+        len(group) >= 3
+        for group in slot_buyers.values()
+    ):
+
+        raise RuntimeError(
+            "Possible coordinated same-slot buying"
+        )
+
+    funders = defaultdict(set)
+
+    for buyer in list(buyers)[:8]:
+
+        history = helius_transactions(
+            buyer,
+            30
+        )
+
+        if not isinstance(history, list) or not history:
+
+            raise RuntimeError(
+                "Buyer wallet history unavailable"
             )
 
-        def amount(account):
+        for tx in history:
 
-            try:
-                return int(account.get("amount", 0))
+            for transfer in tx.get("nativeTransfers", []):
 
-            except (ValueError, TypeError):
-                return 0
+                if (
+                    transfer.get("toUserAccount") == buyer
+                    and transfer.get("fromUserAccount")
+                    and int(transfer.get("amount", 0)) >= 10_000_000
+                ):
 
-        accounts.sort(
-            key=amount,
-            reverse=True
+                    funders[
+                        transfer["fromUserAccount"]
+                    ].add(buyer)
+
+    if any(
+        len(group) >= 3
+        for group in funders.values()
+    ):
+
+        raise RuntimeError(
+            "Common-funder cluster detected"
         )
 
-        lines = []
+    return (
+        f"PASS: {len(buyers)} buyers; no strong cluster detected"
+    )
 
-        for account in accounts[:5]:
 
-            owner = account.get(
-                "owner", "Unknown"
-            )
+# =========================================================
+# MARKET PAIR
+# =========================================================
 
-            short = (
-                owner[:8] + "..." + owner[-5:]
-                if len(owner) > 18
-                else owner
-            )
+def market_pair(mint):
 
-            lines.append(
-                f"• {short}: {amount(account):,} raw units"
-            )
+    data = http_json(
+        "GET",
+        f"{DEX}/latest/dex/tokens/{mint}"
+    )
 
-        return (
-            f"{len(accounts)} accounts (first page)",
-            "\n".join(lines)
+    pairs = [
+
+        p for p in (data.get("pairs") or [])
+
+        if (
+            p.get("chainId") == "solana"
+            and p.get("baseToken", {}).get("address") == mint
+            and float(
+                (p.get("liquidity") or {}).get("usd") or 0
+            ) >= MIN_LIQUIDITY
         )
+    ]
 
-    except Exception as error:
+    if not pairs:
+        return None
 
-        print("Holder error:", error)
-
-        return (
-            "Helius unavailable",
-            "Not available"
+    return max(
+        pairs,
+        key=lambda p: float(
+            (p.get("liquidity") or {}).get("usd") or 0
         )
+    )
 
 
-# ==========================================
+# =========================================================
 # MAIN SCANNER
-# ==========================================
+# =========================================================
 
 def scan():
 
     seen = load_seen()
 
-    tokens = get_tokens()
+    candidates = discover_tokens()
 
     alerts_sent = 0
 
-    print("Starting BAFFA SOLANA RADER scan")
+    print("Starting BAFFA SOLANA RADER")
 
-    print(
-        f"Market cap range: ${MIN_MARKET_CAP:,} - ${MAX_MARKET_CAP:,}"
-    )
+    print("Market cap: $5,000 - $100,000")
 
-    for token in tokens:
+    print("Token age: 5 hours - 30 days")
+
+    print("LP minimum: 95%")
+
+    for mint in candidates:
 
         if alerts_sent >= MAX_ALERTS_PER_SCAN:
             break
 
-        mint = token.get("tokenAddress")
-
-        if not mint or mint in seen:
+        if mint in seen:
             continue
 
         try:
 
-            response = session.get(
-                f"{DEX}/latest/dex/tokens/{mint}",
-                timeout=25
-            )
+            pair = market_pair(mint)
 
-            response.raise_for_status()
-
-            pairs = (
-                response.json().get("pairs") or []
-            )
-
-            pairs = [
-                p for p in pairs
-                if p.get("chainId") == "solana"
-                and (
-                    p.get("liquidity") or {}
-                ).get("usd", 0) >= MIN_LIQUIDITY
-            ]
-
-            if not pairs:
+            if not pair:
                 continue
 
-            pair = max(
-                pairs,
-                key=lambda p: (
-                    p.get("liquidity") or {}
-                ).get("usd", 0)
-            )
+            # MARKET CAP - NEVER USE FDV
+            mc = pair.get("marketCap")
 
-            liquidity = (
-                pair.get("liquidity") or {}
-            ).get("usd", 0)
+            if mc is None:
 
-            # STRICT: USE MARKET CAP ONLY
-            market_cap = pair.get("marketCap")
-
-            if market_cap is None:
-
-                print(
-                    f"Rejected {mint}: Market cap unavailable"
+                raise RuntimeError(
+                    "Market cap unavailable"
                 )
 
+            mc = float(mc)
+
+            if not MIN_MARKET_CAP <= mc <= MAX_MARKET_CAP:
                 continue
 
-            try:
-                market_cap = float(market_cap)
+            liquidity = float(
+                (pair.get("liquidity") or {}).get("usd") or 0
+            )
 
-            except (ValueError, TypeError):
-                continue
-
-            if not (
-                MIN_MARKET_CAP
-                <= market_cap
-                <= MAX_MARKET_CAP
-            ):
-
-                print(
-                    f"Rejected {mint}: Market cap ${market_cap:,.0f}"
-                )
-
-                continue
-
-            volume = (
-                pair.get("volume") or {}
-            ).get("m5", 0)
+            volume = float(
+                (pair.get("volume") or {}).get("m5") or 0
+            )
 
             txns = (
                 pair.get("txns") or {}
-            ).get("m5", {})
+            ).get("m5") or {}
 
-            buys = txns.get("buys", 0)
-            sells = txns.get("sells", 0)
+            buys = int(txns.get("buys") or 0)
 
-            created = pair.get("pairCreatedAt")
+            sells = int(txns.get("sells") or 0)
 
-            if not created:
+            if liquidity < MIN_LIQUIDITY:
                 continue
 
-            age = (
-                time.time() * 1000 - created
-            ) / 3600000
-
-            if not (
-                1 <= age <= MAX_TOKEN_AGE_HOURS
-            ):
+            if volume < MIN_VOLUME_5M:
                 continue
 
             if buys < MIN_BUYS_5M:
@@ -843,153 +847,129 @@ def scan():
             if buys <= sells:
                 continue
 
-            if volume < MIN_VOLUME_5M:
+            # REAL MINT AGE
+            age = mint_creation_age_hours(mint)
+
+            if not (
+                MIN_TOKEN_AGE_HOURS
+                <= age
+                <= MAX_TOKEN_AGE_HOURS
+            ):
+
                 continue
 
-            base = pair.get("baseToken") or {}
+            name = pair.get(
+                "baseToken", {}
+            ).get("name", "Unknown")
 
-            name = base.get("name", "Unknown")
-            symbol = base.get("symbol", "Unknown")
+            symbol = pair.get(
+                "baseToken", {}
+            ).get("symbol", "Unknown")
 
             chart = pair.get("url", "")
 
-            pair_address = pair.get("pairAddress")
+            pool = pair.get("pairAddress")
 
-            if not pair_address:
-                continue
+            if not pool:
 
-            try:
+                raise RuntimeError("Pool address missing")
 
-                token_price = float(
-                    pair.get("priceUsd") or 0
-                )
-
-            except (ValueError, TypeError):
-
-                token_price = 0
-
-            if token_price <= 0:
-                continue
-
-            # ANTI-BUNDLE
-            bundle_status, bundle_details = (
-                anti_bundle_cluster(
-                    pair_address,
-                    mint
-                )
+            # SECURITY CHECK 1
+            ok, authority_detail = (
+                check_authorities_and_extensions(mint)
             )
 
-            print(
-                f"{symbol}: Anti-cluster={bundle_status}"
+            if not ok:
+                raise RuntimeError(authority_detail)
+
+            # SECURITY CHECK 2
+            report = rugcheck_report(mint)
+
+            ok, rug_detail, risk_score = (
+                inspect_rugcheck(report)
             )
 
-            if bundle_status != "PASS":
-                continue
+            if not ok:
+                raise RuntimeError(rug_detail)
 
-            # BUYING ACTIVITY
-            activity = analyze_buying_activity(
-                pair_address,
-                mint,
-                token_price
+            # SECURITY CHECK 3
+            ok, holder_detail = (
+                holder_concentration(mint, pool)
             )
 
-            # SMART MONEY
-            smart_status, smart_details = (
-                smart_money_status()
+            if not ok:
+                raise RuntimeError(holder_detail)
+
+            # SECURITY CHECK 4
+            developer_detail = (
+                verify_developer_history(report, mint)
             )
 
-            fast_message = (
-                "⚡ BAFFA FAST ALERT ⚡\n\n"
+            # SECURITY CHECK 5
+            cluster_detail = (
+                anti_bundle_cluster(pool, mint)
+            )
+
+            # SEND ONLY AFTER ALL CHECKS PASS
+            message = (
+                "⚡ BAFFA SOLANA RADER — PASSED ⚡\n\n"
+
                 f"Token: {name} ({symbol})\n"
-                f"Mint: {mint}\n\n"
-                f"Market Cap: ${market_cap:,.0f}\n"
+
+                f"Mint: {mint}\n"
+
+                f"Market Cap: ${mc:,.0f}\n"
+
                 f"Liquidity: ${liquidity:,.0f}\n"
-                f"Age: {age:.1f} hours\n\n"
+
+                f"Mint Age: {age:.1f} hours\n\n"
+
                 f"5m Buys: {buys}\n"
+
                 f"5m Sells: {sells}\n"
+
                 f"5m Volume: ${volume:,.0f}\n\n"
-                "🐋 BUYING ACTIVITY\n"
-                f"Identified buyers: {activity['buyers']}\n"
-                f"Possible whale transfers: {activity['whales']}\n"
-                f"Largest estimated transfer: ${activity['largest_buy']:,.0f}\n\n"
-                "🧠 SMART MONEY\n"
-                f"Status: {smart_status}\n"
-                f"{smart_details}\n\n"
-                "🛡️ ANTI-BUNDLE / CLUSTER\n"
-                f"Status: {bundle_status}\n"
-                f"{bundle_details}\n\n"
+
+                "🛡️ SECURITY CHECKS\n"
+
+                f"Authorities: {authority_detail}\n"
+
+                f"RugCheck: {rug_detail}\n"
+
+                f"Risk Score: {risk_score}\n"
+
+                f"Holders: {holder_detail}\n"
+
+                f"Developer: {developer_detail}\n"
+
+                f"Anti-Cluster: {cluster_detail}\n\n"
+
                 f"Chart: {chart}\n\n"
-                "⚠️ Research only. Not a buy guarantee."
+
+                "⚠️ Research signal only. No guarantee of safety or profit."
             )
 
-            send_message(fast_message)
+            send_message(message)
 
             alerts_sent += 1
 
-            print(
-                f"FAST ALERT sent: {symbol}"
-            )
-
-            # FULL REPORT
-            score, level, risk_text, lp_text = (
-                analyze_risk(mint)
-            )
-
-            holder_count, top_holders = (
-                analyze_holders(mint)
-            )
-
-            full_message = (
-                "🔎 BAFFA FULL TOKEN REPORT 🔎\n\n"
-                f"Token: {name} ({symbol})\n"
-                f"Mint: {mint}\n\n"
-                f"Market Cap: ${market_cap:,.0f}\n"
-                f"Liquidity: ${liquidity:,.0f}\n"
-                f"Age: {age:.1f} hours\n\n"
-                f"5m Buys: {buys}\n"
-                f"5m Sells: {sells}\n"
-                f"5m Volume: ${volume:,.0f}\n\n"
-                "🐋 WHALE ACTIVITY\n"
-                f"Possible whale transfers: {activity['whales']}\n"
-                f"Largest estimated transfer: ${activity['largest_buy']:,.0f}\n\n"
-                "🧠 SMART MONEY\n"
-                f"Status: {smart_status}\n"
-                f"{smart_details}\n\n"
-                "🛡️ ANTI-BUNDLE / CLUSTER\n"
-                f"Status: {bundle_status}\n"
-                f"{bundle_details}\n\n"
-                "👥 HOLDER SNAPSHOT\n"
-                f"Accounts: {holder_count}\n"
-                f"Top accounts:\n{top_holders}\n\n"
-                "🛡️ RUGCHECK\n"
-                f"Risk Score: {score}\n"
-                f"Risk Level: {level}\n"
-                f"LP Locked: {lp_text}\n"
-                f"Risks:\n{risk_text}\n\n"
-                f"Chart: {chart}\n\n"
-                "IMPORTANT:\n"
-                "Whale amounts are estimates, not verified buys.\n"
-                "Smart Money profitability is not verified.\n"
-                "Bundle screening is heuristic, not proof.\n"
-                "No signal guarantees profit or safety."
-            )
-
-            send_message(full_message)
-
-            print(
-                f"FULL REPORT sent: {symbol}"
-            )
-
             seen.add(mint)
+
             save_seen(seen)
+
+            print(
+                f"ALERT SENT: {symbol}"
+            )
 
             time.sleep(1)
 
         except Exception as error:
 
             print(
-                f"Token error {mint}: {str(error)[:200]}"
+                f"REJECTED {mint}: {str(error)[:220]}"
             )
+
+            continue
 
     save_seen(seen)
 
@@ -999,4 +979,5 @@ def scan():
 
 
 if __name__ == "__main__":
+
     scan()
